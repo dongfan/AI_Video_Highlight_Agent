@@ -6,12 +6,13 @@ from transformers import pipeline
 # Google GenAI 관련 import 추가
 from google import genai
 import os
+import torch
+import time
 
 # --- LLM 클라이언트 초기화 및 설정 ---
 try:
     # 🌟🌟🌟 수정 2: genai.Client()에 api_key를 명시적으로 전달합니다. 🌟🌟🌟
     # 이렇게 하면 라이브러리가 자동으로 찾으려다가 실패하는 문제를 방지합니다.
-    os.environ['GEMINI_API_KEY'] = "AIzaSyC8VG58BV21_5b1sElV0vuZ2rtjdkfxxwE"
     client = genai.Client(api_key=os.getenv("GEMINI_API_KEY")) 
     
     GEMINI_MODEL = "gemini-2.5-flash" 
@@ -29,16 +30,35 @@ except Exception as e:
     exit()
 
 class HighlightAgent:
-    def __init__(self, stt_model="openai/whisper-base"):
-        print("✨ AI 에이전트 초기화 시작 (Gemini API 사용)...")
-        self.stt_model = stt_model
+    def __init__(self):
+        # print("✨ AI 에이전트 초기화 시작 (Gemini API 사용)...")
+        # self.stt_model = stt_model
+        # # 1. Whisper STT 파이프라인 초기화 (로컬에서 CPU/GPU 사용)
+        # self.speech_recognizer = pipeline(
+        #     "automatic-speech-recognition", 
+        #     model=self.stt_model, 
+        #     device=-1 
+        # )
+        global client # 전역 client 객체 사용 선언
+        global GEMINI_MODEL # 전역 모델 이름 사용 선언
         
-        # 1. Whisper STT 파이프라인 초기화 (로컬에서 CPU/GPU 사용)
-        self.speech_recognizer = pipeline(
-            "automatic-speech-recognition", 
-            model=self.stt_model, 
-            device=-1 
-        )
+        self.client = client # 인스턴스 변수로 저장
+        self.model_name = GEMINI_MODEL # 인스턴스 변수로 저장
+
+        # 🌟🌟🌟 모델 크기를 'large-v3'로 변경 🌟🌟🌟
+        WHISPER_MODEL_NAME = "openai/whisper-medium"
+
+        try:
+            self.speech_recognizer = pipeline(
+                "automatic-speech-recognition", 
+                model=WHISPER_MODEL_NAME, 
+                device=0 if torch.cuda.is_available() else -1
+            )
+            print("✅ Whisper STT 로드 완료.")
+        except Exception as e:
+            print(f"❌ Whisper STT 로드 오류: {e}")
+            exit()
+
         print("✅ Whisper STT 로드 완료.")
         
         # 이전의 _load_llama_3_8b() 함수는 완전히 제거합니다.
@@ -46,19 +66,26 @@ class HighlightAgent:
     def get_transcript(self, audio_path):
         """오디오 파일을 텍스트 스크립트로 변환합니다."""
         print(f"🎤 스크립트 추출 시작: {audio_path}")
+        start_time = time.time()
         try:
             audio_data, _ = librosa.load(audio_path, sr=16000) 
             
             # 🌟 수정: return_timestamps='word' 또는 'True'를 사용하여 세그먼트 정보를 받습니다.
             result = self.speech_recognizer(
                 audio_data,
-                chunk_length_s=30, 
+                task="translate",
+                # chunk_length_s=30, Whisper 자체 청킹 알고리즘 사용
                 return_timestamps=True, # 문장 단위 타임스탬프 반환
                 # 🌟 추가: 한국어 번역을 원할 경우 task='translate', language='en'을 사용
                 # 현재는 한국어 대본이므로 language='ko'로 설정 (옵션)
                 language='ko' 
             )
-            
+
+            # 🌟🌟🌟 추가: 타이머 종료 및 시간 출력 🌟🌟🌟
+            end_time = time.time()
+            duration = end_time - start_time
+            print(f"✅ 스크립트 및 세그먼트 추출 완료. (총 소요 시간: {duration:.2f}초)")
+
             # 전체 스크립트 (LLM 분석용)
             full_transcript = result['text'] 
             # 세그먼트 데이터 (자막 생성용)
@@ -124,3 +151,51 @@ class HighlightAgent:
             print(f"❌ Gemini API 호출 또는 JSON 파싱 오류: {e}")
             return None
         
+    def refine_subtitles(self, segments, video_context):
+        """LLM을 사용하여 자막 세그먼트의 텍스트 품질을 정제합니다."""
+        
+        # 1. LLM에 전달할 JSON 문자열 생성
+        segments_json = json.dumps(segments, ensure_ascii=False, indent=2)
+        
+        # 2. 프롬프트 정의
+        prompt = f"""
+        당신은 전문 영상 자막 편집자입니다.
+        [영상 컨텍스트] 이 영상은 {video_context}입니다. ⬅️ 컨텍스트 활용
+        아래는 Whisper 모델이 추출한 JSON 형식의 자막 세그먼트 데이터입니다.
+
+        당신의 목표는 다음과 같습니다:
+        1. 각 세그먼트의 'text' 내용을 확인하여, 어색한 직역이나 문법 오류, 잘못된 구두점 등을 한국어 문맥에 **자연스럽고 매끄럽게** 수정합니다.
+        2. 대사가 너무 긴 경우 가독성을 위해 문장의 핵심 내용을 **간결하게 다듬어** 자막으로 적합하게 만듭니다.
+        3. **타임스탬프('timestamp' 필드)는 절대 수정하지 마세요.**
+        4. 결과는 입력과 동일한 **JSON 배열 형식**을 유지해서 반환해야 합니다.
+
+        입력 JSON 데이터:
+        {segments_json}
+        """
+        
+        try:
+            # 3. Gemini API 호출
+            response = self.client.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config=genai.types.GenerateContentConfig(
+                     response_mime_type="application/json", # JSON 출력 강제
+                 )
+            )
+            
+            # 4. LLM 응답에서 JSON 문자열 파싱
+            # LLM이 JSON 블록(```json ... ```)으로 응답할 수 있으므로, JSON만 추출합니다.
+            json_text = response.text.strip()
+            if json_text.startswith("```json"):
+                json_text = json_text.strip("```json").strip()
+            if json_text.endswith("```"):
+                json_text = json_text.rstrip("```").strip()
+                
+            refined_segments = json.loads(json_text)
+            print("✅ LLM 자막 텍스트 정제 완료.")
+            return refined_segments
+            
+        except Exception as e:
+            print(f"❌ LLM 자막 정제 오류 발생: {e}")
+            # 오류 발생 시 원본 세그먼트를 반환하여 파이프라인이 중단되지 않도록 합니다.
+            return segments
